@@ -23,21 +23,23 @@ API.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config;
-    if (error.response && error.response.status === 401 && !originalRequest._retry) {
+    if (error.response && error.response.status === 401 && !originalRequest._retry && !originalRequest.url?.includes("/auth/login")) {
       originalRequest._retry = true;
       const refreshToken = localStorage.getItem("refresh_token");
-      if (refreshToken) {
-        try {
-          const res = await axios.post(`${BASE_URL}/auth/refresh`, { refresh_token: refreshToken });
-          const newAccessToken = res.data.access_token;
-          localStorage.setItem("access_token", newAccessToken);
-          originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
-          return API(originalRequest);
-        } catch (refreshError) {
-          console.error("Refresh token validation failed, clearing tokens", refreshError);
-          localStorage.removeItem("access_token");
-          localStorage.removeItem("refresh_token");
-        }
+      try {
+        const res = await axios.post(
+          `${BASE_URL}/auth/refresh`,
+          refreshToken ? { refresh_token: refreshToken } : {},
+          { withCredentials: true }
+        );
+        const newAccessToken = res.data.access_token;
+        localStorage.setItem("access_token", newAccessToken);
+        originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
+        return API(originalRequest);
+      } catch (refreshError) {
+        console.error("Refresh token validation failed, clearing tokens", refreshError);
+        localStorage.removeItem("access_token");
+        localStorage.removeItem("refresh_token");
       }
     }
     return Promise.reject(error);

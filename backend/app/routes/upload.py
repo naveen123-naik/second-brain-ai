@@ -19,6 +19,22 @@ router = APIRouter()
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
+ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".txt", ".md"}
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
+
+
+def safe_user_file_path(user_id: int, filename: str) -> tuple[str, str]:
+    """Return (sanitized_filename, resolved_path) strictly inside the user's upload directory."""
+    safe_name = os.path.basename((filename or "").strip())
+    if not safe_name or safe_name in (".", "..") or "/" in safe_name or "\\" in safe_name:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    base_dir = os.path.realpath(os.path.join(UPLOAD_DIR, f"user_{int(user_id)}"))
+    os.makedirs(base_dir, exist_ok=True)
+    target_path = os.path.realpath(os.path.join(base_dir, safe_name))
+    if not target_path.startswith(base_dir + os.sep):
+        raise HTTPException(status_code=400, detail="Invalid file path.")
+    return safe_name, target_path
+
 
 class AnalyzeRequest(BaseModel):
     filename: str
@@ -54,16 +70,22 @@ async def upload_file(
     current_user: User = Depends(get_verified_user)
 ):
     try:
-        # Save file to user-scoped folder
-        user_upload_dir = os.path.join(UPLOAD_DIR, f"user_{current_user.id}")
-        os.makedirs(user_upload_dir, exist_ok=True)
-        file_path = os.path.join(user_upload_dir, file.filename)
+        # Sanitize filename and enforce extension / size limits
+        safe_name, file_path = safe_user_file_path(current_user.id, file.filename)
+        user_upload_dir = os.path.dirname(file_path)
+
+        ext = os.path.splitext(safe_name)[1].lower()
+        if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Unsupported file type. Allowed: .pdf, .txt, .md")
+
+        file_bytes = await file.read()
+        if len(file_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="File exceeds maximum allowed size (20 MB).")
 
         with open(file_path, "wb") as f:
-            f.write(await file.read())
+            f.write(file_bytes)
 
         # Load file content
-        ext = os.path.splitext(file.filename)[1].lower()
         if ext == ".pdf":
             loader = PyPDFLoader(file_path)
             documents = loader.load()
@@ -84,9 +106,9 @@ async def upload_file(
         save_vector_store(chunks, current_user.id)
 
         # Save metadata for active file state tracking
-        meta_path = os.path.join(user_upload_dir, f"{file.filename}.meta.json")
+        meta_path = os.path.join(user_upload_dir, f"{safe_name}.meta.json")
         meta_data = {
-            "filename": file.filename,
+            "filename": safe_name,
             "chunks": len(chunks),
             "uploaded_at": datetime.utcnow().isoformat()
         }
@@ -95,14 +117,14 @@ async def upload_file(
 
         # Save record to Database
         db_doc = db.query(Document).filter(
-            Document.filename == file.filename,
+            Document.filename == safe_name,
             Document.user_id == current_user.id
         ).first()
         
         if not db_doc:
             db_doc = Document(
                 user_id=current_user.id,
-                filename=file.filename,
+                filename=safe_name,
                 filepath=file_path,
                 uploaded_at=datetime.utcnow()
             )
@@ -113,18 +135,18 @@ async def upload_file(
 
         return {
             "message": "File uploaded successfully",
-            "filename": file.filename,
+            "filename": safe_name,
             "chunks": len(chunks),
             "vector_store": "created"
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
-        import traceback
         print(f"[Upload Error] Exception during file upload: {e}")
-        traceback.print_exc()
         return {
             "message": "Upload failed",
-            "error": str(e)
+            "error": "Internal file processing error"
         }
 
 
@@ -133,9 +155,8 @@ async def analyze_file(
     request: AnalyzeRequest,
     current_user: User = Depends(get_verified_user)
 ):
-    filename = request.filename
-    user_upload_dir = os.path.join(UPLOAD_DIR, f"user_{current_user.id}")
-    file_path = os.path.join(user_upload_dir, filename)
+    filename, file_path = safe_user_file_path(current_user.id, request.filename)
+    user_upload_dir = os.path.dirname(file_path)
 
     if not os.path.exists(file_path):
         return {"error": "File not found", "message": f"File {filename} does not exist."}
@@ -337,8 +358,8 @@ async def get_active_document(
         try:
             with open(latest_meta, "r", encoding="utf-8") as file:
                 data = json.load(file)
-                # Check if the actual file also exists
-                actual_file = os.path.join(user_upload_dir, data["filename"])
+                # Check if the actual file also exists within user directory
+                _, actual_file = safe_user_file_path(current_user.id, data["filename"])
                 if os.path.exists(actual_file):
                     return {"active": True, **data}
         except Exception as e:
@@ -355,8 +376,8 @@ async def get_document_report(
     """
     Retrieve the cached analysis report for a file if it exists.
     """
-    user_upload_dir = os.path.join(UPLOAD_DIR, f"user_{current_user.id}")
-    report_path = os.path.join(user_upload_dir, f"{filename}.report.json")
+    safe_name, report_target = safe_user_file_path(current_user.id, filename)
+    report_path = f"{report_target}.report.json"
     if os.path.exists(report_path):
         try:
             with open(report_path, "r", encoding="utf-8") as f:

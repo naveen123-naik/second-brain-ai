@@ -1,8 +1,9 @@
 import os
 import base64
 import io
+import uuid
 import requests
-from fastapi import APIRouter, UploadFile, File, Depends
+from fastapi import APIRouter, UploadFile, File, Depends, HTTPException
 from pydantic import BaseModel
 from app.rag.pipeline import ask_ai
 from app.utils.auth import get_verified_user
@@ -105,18 +106,27 @@ async def text_to_speech(request: TTSRequest, current_user: User = Depends(get_v
     return {"audio_base64": audio_base64}
 
 
+ALLOWED_AUDIO_EXTENSIONS = {".webm", ".wav", ".mp3", ".m4a", ".ogg"}
+MAX_AUDIO_BYTES = 25 * 1024 * 1024  # 25 MB
+
 @router.post("/conversation")
 async def voice_conversation(file: UploadFile = File(...), current_user: User = Depends(get_verified_user)):
-    # 1. Save uploaded audio temporarily
-    temp_audio_path = f"temp_{current_user.id}_{file.filename}"
+    # 1. Validate filename/size and save uploaded audio with a random server-generated name
+    original_name = os.path.basename((file.filename or "recording.webm").strip())
+    ext = os.path.splitext(original_name)[1].lower()
+    if ext not in ALLOWED_AUDIO_EXTENSIONS:
+        ext = ".webm"
+
+    audio_bytes = await file.read()
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Audio file exceeds maximum allowed size (25 MB).")
+
+    temp_audio_path = f"temp_{int(current_user.id)}_{uuid.uuid4().hex}{ext}"
     with open(temp_audio_path, "wb") as f:
-        f.write(await file.read())
+        f.write(audio_bytes)
         
     try:
         # 2. Transcribe audio using Whisper (Groq API)
-        with open(temp_audio_path, "rb") as audio_file:
-            audio_bytes = audio_file.read()
-            
         debug_info = f"Audio size: {len(audio_bytes)} bytes. "
         
         # If the audio is too small (e.g., quick click), it will crash the Groq API.
@@ -129,16 +139,16 @@ async def voice_conversation(file: UploadFile = File(...), current_user: User = 
                 with open(temp_audio_path, "rb") as af:
                     transcript_response = client.audio.transcriptions.create(
                         model="whisper-large-v3",
-                        file=("recording.webm", af.read())
+                        file=(f"recording{ext}", af.read())
                     )
                 transcript = transcript_response.text
             except Exception as stt_e:
                 print(f"[STT Warning] Could not process audio file: {stt_e}")
                 transcript = ""
-                debug_info += f"STT Error: {str(stt_e)}"
+                debug_info += "STT processing failed."
 
         # 3. Handle based on input source (mic vs uploaded file)
-        is_mic = file.filename.startswith("recording") or file.filename == "voice.wav"
+        is_mic = original_name.startswith("recording") or original_name == "voice.wav"
         
         if is_mic:
             # Mic input workflow: short, conversational, instant TTS
@@ -178,9 +188,6 @@ async def voice_conversation(file: UploadFile = File(...), current_user: User = 
         }
     except Exception as e:
         print("[Voice Error]", e)
-        import traceback
-        with open("error.log", "a") as err_file:
-            err_file.write(f"Error: {e}\nTraceback:\n{traceback.format_exc()}\n")
         return {"transcript": "STT Pipeline failure.", "answer": "The AI context engine encountered an error. Check console logs.", "audio_base64": ""}
     finally:
         # Cleanup temp file

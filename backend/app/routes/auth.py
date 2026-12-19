@@ -1,17 +1,18 @@
 import uuid
-import random
 import re
 import time
 import os
+import threading
 from collections import defaultdict
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Response, Cookie
 from pydantic import BaseModel, EmailStr
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.user import User, UserSession
 from app.utils.auth import hash_password, verify_password, create_jwt, decode_jwt, get_current_user
-from app.config import GOOGLE_CLIENT_ID, ENV
+from app.config import GOOGLE_CLIENT_ID, ENV, AUTH_REQUIRED
 from google.oauth2 import id_token
 from google.auth.transport import requests
 
@@ -23,14 +24,28 @@ router = APIRouter(
 # Email regex helper
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
 
-# In-memory rate limiting dictionary: key -> list of timestamps
+# In-memory sliding-window rate limiting (key -> list of timestamps)
+_rate_limit_lock = threading.Lock()
+_MAX_RATE_LIMIT_KEYS = 10000
 rate_limit_store = defaultdict(list)
 
 def enforce_rate_limit(key: str, max_requests: int = 5, period_seconds: int = 900):
-    """
-    Rate limiting disabled to allow unrestricted authentication attempts.
-    """
-    pass
+    now = time.monotonic()
+    cutoff = now - period_seconds
+    with _rate_limit_lock:
+        if len(rate_limit_store) > _MAX_RATE_LIMIT_KEYS:
+            expired_keys = [k for k, ts in rate_limit_store.items() if not ts or ts[-1] <= cutoff]
+            for k in expired_keys:
+                del rate_limit_store[k]
+        timestamps = [t for t in rate_limit_store[key] if t > cutoff]
+        if len(timestamps) >= max_requests:
+            rate_limit_store[key] = timestamps
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many attempts. Please try again later."
+            )
+        timestamps.append(now)
+        rate_limit_store[key] = timestamps
 
 def validate_password_strength(password: str):
     if len(password) < 8:
@@ -109,7 +124,8 @@ class ProfileUpdateRequest(BaseModel):
 @router.get("/config")
 def get_auth_config():
     return {
-        "google_client_id": GOOGLE_CLIENT_ID
+        "google_client_id": GOOGLE_CLIENT_ID,
+        "auth_required": AUTH_REQUIRED
     }
 
 @router.post("/signup")
@@ -118,22 +134,23 @@ def signup(request: SignupRequest, req: Request, db: Session = Depends(get_db)):
     client_ip = req.client.host if req.client else "unknown"
     enforce_rate_limit(f"signup:{client_ip}", max_requests=5, period_seconds=900)
 
+    email = request.email.strip().lower()
     # Validate Email Format
-    if not EMAIL_REGEX.match(request.email):
+    if not EMAIL_REGEX.match(email):
         raise HTTPException(status_code=400, detail="Invalid email format.")
 
     # Validate Password Strength
     validate_password_strength(request.password)
 
     # Check if user already exists
-    existing = db.query(User).filter(User.email == request.email).first()
+    existing = db.query(User).filter(User.email == email).first()
     if existing:
         raise HTTPException(status_code=400, detail="User with this email already exists.")
     
     assigned_role = "user"
     
     new_user = User(
-        email=request.email,
+        email=email,
         hashed_password=hash_password(request.password),
         role=assigned_role,
         auth_provider="email",
@@ -169,12 +186,13 @@ def resend_code(request: ResendCodeRequest, req: Request, db: Session = Depends(
 
 @router.post("/login")
 def login(request: LoginRequest, response: Response, req: Request, db: Session = Depends(get_db)):
+    email = request.email.strip().lower()
     # Rate limit logins by IP and email to protect against brute-force
     client_ip = req.client.host if req.client else "unknown"
-    enforce_rate_limit(f"login:{client_ip}", max_requests=5, period_seconds=300)
-    enforce_rate_limit(f"login_email:{request.email}", max_requests=5, period_seconds=300)
+    enforce_rate_limit(f"login:{client_ip}", max_requests=10, period_seconds=300)
+    enforce_rate_limit(f"login_email:{email}", max_requests=5, period_seconds=300)
 
-    user = db.query(User).filter(User.email == request.email).first()
+    user = db.query(User).filter(User.email == email).first()
     if not user or not verify_password(request.password, user.hashed_password):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
         
@@ -185,7 +203,7 @@ def login(request: LoginRequest, response: Response, req: Request, db: Session =
         raise HTTPException(status_code=403, detail="Email verification pending.")
 
     # Create tokens
-    access_token = create_jwt({"sub": user.id, "role": user.role}, timedelta(minutes=15))
+    access_token = create_jwt({"sub": user.id, "role": user.role, "type": "access"}, timedelta(minutes=15))
     refresh_token = create_jwt({"sub": user.id, "type": "refresh"}, timedelta(days=7))
     
     # Save session
@@ -234,7 +252,7 @@ def refresh(response: Response, request: RefreshRequest = None, refresh_token_co
     if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="User not active")
         
-    access_token = create_jwt({"sub": user.id, "role": user.role}, timedelta(minutes=15))
+    access_token = create_jwt({"sub": user.id, "role": user.role, "type": "access"}, timedelta(minutes=15))
     
     # Set cookies again to update expiry
     set_auth_cookies(response, access_token)
@@ -253,17 +271,20 @@ def logout(response: Response):
 
 @router.post("/google")
 def google_signin(request: GoogleLoginRequest, response: Response, req: Request, db: Session = Depends(get_db)):
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(status_code=503, detail="Google authentication is not configured.")
+    client_ip = req.client.host if req.client else "unknown"
+    enforce_rate_limit(f"google:{client_ip}", max_requests=10, period_seconds=300)
     try:
         # Verify Google Token ID securely
         idinfo = id_token.verify_oauth2_token(request.token, requests.Request(), GOOGLE_CLIENT_ID)
         google_id = idinfo["sub"]
-        email = idinfo["email"]
+        email = idinfo["email"].strip().lower()
         name = idinfo.get("name")
         picture = idinfo.get("picture")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=f"Invalid Google Token: {str(e)}")
 
-    client_ip = req.client.host if req.client else "unknown"
     user = db.query(User).filter(User.email == email).first()
     
     if not user:
@@ -293,7 +314,7 @@ def google_signin(request: GoogleLoginRequest, response: Response, req: Request,
         db.commit()
         db.refresh(user)
         
-    access_token = create_jwt({"sub": user.id, "role": user.role}, timedelta(minutes=15))
+    access_token = create_jwt({"sub": user.id, "role": user.role, "type": "access"}, timedelta(minutes=15))
     refresh_token = create_jwt({"sub": user.id, "type": "refresh"}, timedelta(days=7))
     
     # Save session
@@ -327,9 +348,9 @@ def forgot_password(request: ForgotPasswordRequest, req: Request, db: Session = 
     client_ip = req.client.host if req.client else "unknown"
     enforce_rate_limit(f"forgot:{client_ip}", max_requests=3, period_seconds=900)
 
-    user = db.query(User).filter(User.email == request.email).first()
+    user = db.query(User).filter(User.email == request.email.strip().lower()).first()
     if not user:
-        return {"message": "If this email is registered, a password reset link has been sent."}
+        return {"message": "If this email is registered, a password reset link has been generated."}
     
     # Generate password reset token
     reset_token = create_jwt(
@@ -337,10 +358,14 @@ def forgot_password(request: ForgotPasswordRequest, req: Request, db: Session = 
         timedelta(minutes=15)
     )
     
-    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173")
+    raw_frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173")
+    frontend_url = raw_frontend_url.split(",")[0].strip().rstrip("/")
     reset_link = f"{frontend_url}/reset-password?token={reset_token}"
     
-    print(f"[AUTH] Password reset link for {user.email}: {reset_link}")
+    if ENV != "production":
+        print(f"[AUTH] Password reset link generated for {user.email}: {reset_link}")
+    else:
+        print(f"[AUTH] Password reset token generated for user_id={user.id}")
         
     return {"message": "If this email is registered, a password reset link has been generated."}
 
@@ -384,9 +409,17 @@ def get_profile(current_user: User = Depends(get_current_user)):
 @router.put("/me")
 def update_profile(request: ProfileUpdateRequest, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if request.name is not None:
-        current_user.name = request.name
+        cleaned_name = request.name.strip()
+        if len(cleaned_name) > 100:
+            raise HTTPException(status_code=400, detail="Name must be 100 characters or fewer.")
+        current_user.name = cleaned_name
     if request.profile_picture is not None:
-        current_user.profile_picture = request.profile_picture
+        pic = request.profile_picture.strip()
+        if pic:
+            parsed = urlparse(pic)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise HTTPException(status_code=400, detail="Profile picture must be a valid http or https URL.")
+        current_user.profile_picture = pic or None
     db.commit()
     db.refresh(current_user)
     return {

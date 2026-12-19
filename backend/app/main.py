@@ -44,34 +44,32 @@ def on_startup():
         finally:
             db_migration.close()
 
-        # Provision default user
+        # Provision initial admin user ONLY if explicitly configured via env vars
+        # and never overwrite an existing user's password on startup.
         db = SessionLocal()
         try:
-            email = os.getenv("ADMIN_EMAIL", "kethavathnaveennaik1234@gmail.com")
-            password = os.getenv("ADMIN_PASSWORD", "Naveen@123//")
-            name = os.getenv("ADMIN_NAME", "Naik Naveen")
-            
-            existing_user = db.query(User).filter(User.email == email).first()
-            if not existing_user:
-                new_user = User(
-                    email=email,
-                    hashed_password=hash_password(password),
-                    name=name,
-                    auth_provider="email",
-                    profile_picture="https://api.dicebear.com/7.x/bottts/svg?seed=Archivist",
-                    role="user",
-                    is_active=True,
-                    is_verified=True
-                )
-                db.add(new_user)
-                db.commit()
-                print(f"Database Startup: Seeded default user ({email})")
-            else:
-                existing_user.hashed_password = hash_password(password)
-                existing_user.name = name
-                existing_user.role = "user"
-                db.commit()
-                print(f"Database Startup: Updated default user ({email})")
+            email = os.getenv("ADMIN_EMAIL", "").strip().lower()
+            password = os.getenv("ADMIN_PASSWORD", "")
+            name = os.getenv("ADMIN_NAME", "Admin").strip()
+
+            if email and password:
+                existing_user = db.query(User).filter(User.email == email).first()
+                if not existing_user:
+                    new_user = User(
+                        email=email,
+                        hashed_password=hash_password(password),
+                        name=name,
+                        auth_provider="email",
+                        profile_picture="https://api.dicebear.com/7.x/bottts/svg?seed=Archivist",
+                        role="user",
+                        is_active=True,
+                        is_verified=True
+                    )
+                    db.add(new_user)
+                    db.commit()
+                    print(f"Database Startup: Seeded configured user ({email})")
+                else:
+                    print(f"Database Startup: Configured user already exists ({email}); skipping password reset.")
         except Exception as e:
             print("Database Startup: Failed to provision default user:", e)
             db.rollback()
@@ -80,20 +78,32 @@ def on_startup():
     except Exception as startup_err:
         print("Database Startup Fatal Error:", startup_err)
 
-# ── Logging middleware (must be FIRST) ─────────────────────────────────────
+# ── Security headers middleware ─────────────────────────────────────────────
+from app.config import ENV, ALLOWED_ORIGIN_REGEX, get_allowed_origins
+
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if ENV == "production":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+# ── Logging middleware ─────────────────────────────────────────────────────
 app.add_middleware(RequestLoggingMiddleware)
 
 # ── CORS ───────────────────────────────────────────────────────────────────
-from app.config import get_allowed_origins
 origins = get_allowed_origins()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
-    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_origin_regex=ALLOWED_ORIGIN_REGEX,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 

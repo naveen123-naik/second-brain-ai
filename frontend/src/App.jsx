@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from "react";
-import { BrowserRouter, Routes, Route, Outlet, useNavigate, Navigate } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Outlet, Navigate } from "react-router-dom";
 import API from "./api/api";
 
 import Layout from "./components/Layout";
@@ -17,70 +17,49 @@ const Settings = lazy(() => import("./pages/Settings"));
 const Help = lazy(() => import("./pages/Help"));
 
 const ProtectedRoute = () => {
-  const navigate = useNavigate();
   const [status, setStatus] = useState("loading");
   const [statusMsg, setStatusMsg] = useState("Connecting to Neural Vault...");
 
   useEffect(() => {
     let isMounted = true;
 
-    const checkAuthWithRetry = async (retries = 3, delayMs = 3000) => {
-      for (let attempt = 1; attempt <= retries; attempt++) {
+    const checkAuth = async () => {
+      try {
+        const res = await API.get("/auth/me");
+        localStorage.setItem("email", res.data.email);
+        localStorage.setItem("role", res.data.role);
+        localStorage.setItem("profile_name", res.data.name);
+        localStorage.setItem("profile_pic", res.data.profile_picture || "");
+        if (isMounted) setStatus("authenticated");
+      } catch (err) {
         if (!isMounted) return;
-        try {
-          if (attempt > 1) {
-            setStatusMsg(`Waking up server (Attempt ${attempt}/${retries})...`);
-          }
-
-          // Step 1: Check existing session
-          const res = await API.get("/auth/me");
-          localStorage.setItem("email", res.data.email);
-          localStorage.setItem("role", res.data.role);
-          localStorage.setItem("profile_name", res.data.name);
-          localStorage.setItem("profile_pic", res.data.profile_picture || "");
-          if (isMounted) setStatus("authenticated");
-          return;
-        } catch {
-          // Step 2: Auto-login
-          try {
-            const loginRes = await API.post("/auth/login", {
-              email: import.meta.env.VITE_DEFAULT_ADMIN_EMAIL || "kethavathnaveennaik1234@gmail.com",
-              password: import.meta.env.VITE_DEFAULT_ADMIN_PASSWORD || "Naveen@123//"
-            });
-            const { access_token, refresh_token, email, role } = loginRes.data;
-            localStorage.setItem("access_token", access_token);
-            localStorage.setItem("refresh_token", refresh_token);
-            localStorage.setItem("email", email);
-            localStorage.setItem("role", role);
-
-            const meRes = await API.get("/auth/me");
-            localStorage.setItem("profile_name", meRes.data.name);
-            localStorage.setItem("profile_pic", meRes.data.profile_picture || "");
-            if (isMounted) setStatus("authenticated");
-            return;
-          } catch (loginErr) {
-            console.warn(`Connection attempt ${attempt} failed:`, loginErr);
-            if (attempt < retries) {
-              await new Promise((r) => setTimeout(r, delayMs));
-            }
-          }
+        if (err.response && (err.response.status === 401 || err.response.status === 403 || err.response.status === 404)) {
+          localStorage.removeItem("access_token");
+          localStorage.removeItem("refresh_token");
+          setStatus("redirect_login");
+        } else {
+          setStatusMsg("Unable to reach server.");
+          setStatus("connection_error");
         }
       }
-      if (isMounted) setStatus("unauthenticated");
     };
 
-    checkAuthWithRetry();
+    checkAuth();
 
     return () => {
       isMounted = false;
     };
-  }, [navigate]);
+  }, []);
 
   if (status === "loading") {
     return <Loading message={statusMsg} />;
   }
 
-  if (status === "unauthenticated") {
+  if (status === "redirect_login") {
+    return <Navigate to="/login" replace />;
+  }
+
+  if (status === "connection_error") {
     const backendUrl = import.meta.env.VITE_API_URL || "http://localhost:8001";
     const isLocalhost = backendUrl.includes("localhost") || backendUrl.includes("127.0.0.1");
 
@@ -140,12 +119,12 @@ function App() {
     <BrowserRouter basename={import.meta.env.BASE_URL}>
       <Suspense fallback={<Loading />}>
         <Routes>
-          {/* Redirect authentication routes to home since login is removed */}
-          <Route path="/login" element={<Navigate to="/" replace />} />
-          <Route path="/signup" element={<Navigate to="/" replace />} />
-          <Route path="/forgot-password" element={<Navigate to="/" replace />} />
-          <Route path="/reset-password" element={<Navigate to="/" replace />} />
-          <Route path="/verify-email" element={<Navigate to="/" replace />} />
+          {/* Authentication routes (used when backend AUTH_REQUIRED=true) */}
+          <Route path="/login" element={<Login />} />
+          <Route path="/signup" element={<SignUp />} />
+          <Route path="/forgot-password" element={<ForgotPassword />} />
+          <Route path="/reset-password" element={<ResetPassword />} />
+          <Route path="/verify-email" element={<VerifyEmail />} />
           
           <Route element={<ProtectedRoute />}>
             <Route element={<Layout />}>

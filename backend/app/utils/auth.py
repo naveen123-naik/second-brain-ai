@@ -3,14 +3,21 @@ import hashlib
 import json
 import base64
 import hmac
+import secrets
 import bcrypt
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from fastapi import Header, HTTPException, Depends, status, Cookie
 from sqlalchemy.orm import Session
+from app.config import ENV, AUTH_REQUIRED
 from app.database import get_db
 from app.models.user import User
 
-SECRET_KEY = os.getenv("JWT_SECRET", "second-brain-neural-secret-key-998822")
+SECRET_KEY = os.getenv("JWT_SECRET", "").strip()
+if not SECRET_KEY:
+    if ENV == "production":
+        raise RuntimeError("JWT_SECRET environment variable must be set in production.")
+    SECRET_KEY = secrets.token_urlsafe(32)
+    print("[Auth Warning] JWT_SECRET not set; using an ephemeral development secret.")
 
 def hash_password(password: str) -> str:
     pw_bytes = password.encode('utf-8')
@@ -39,16 +46,16 @@ def base64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b'=').decode('utf-8')
 
 def base64url_decode(data: str) -> bytes:
-    padding = '=' * (4 - (len(data) % 4))
+    padding = '=' * ((4 - (len(data) % 4)) % 4)
     return base64.urlsafe_b64decode(data + padding)
 
 def create_jwt(payload: dict, expires_in: timedelta) -> str:
     header = {"alg": "HS256", "typ": "JWT"}
     payload_copy = payload.copy()
-    payload_copy["exp"] = int((datetime.utcnow() + expires_in).timestamp())
+    payload_copy["exp"] = int((datetime.now(timezone.utc) + expires_in).timestamp())
     
-    header_json = json.dumps(header).encode('utf-8')
-    payload_json = json.dumps(payload_copy).encode('utf-8')
+    header_json = json.dumps(header, separators=(',', ':')).encode('utf-8')
+    payload_json = json.dumps(payload_copy, separators=(',', ':')).encode('utf-8')
     
     unsigned_token = f"{base64url_encode(header_json)}.{base64url_encode(payload_json)}"
     
@@ -77,15 +84,39 @@ def decode_jwt(token: str) -> dict:
         
         if not hmac.compare_digest(signature, expected_sig):
             raise ValueError("Signature mismatch")
+
+        header = json.loads(base64url_decode(parts[0]).decode('utf-8'))
+        if header.get("alg") != "HS256":
+            raise ValueError("Unsupported algorithm")
             
         payload = json.loads(base64url_decode(parts[1]).decode('utf-8'))
-        
-        if payload.get("exp", 0) < int(datetime.utcnow().timestamp()):
+        exp = payload.get("exp")
+        if not isinstance(exp, (int, float)) or exp < int(datetime.now(timezone.utc).timestamp()):
             raise ValueError("Token expired")
             
         return payload
     except Exception:
         return None
+
+def _get_or_create_guest_user(db: Session) -> User:
+    guest_email = os.getenv("DEFAULT_GUEST_EMAIL", "guest@secondbrain.local").strip().lower()
+    user = db.query(User).filter(User.email == guest_email).first()
+    if not user:
+        user = User(
+            email=guest_email,
+            hashed_password=None,
+            name="Guest",
+            auth_provider="guest",
+            profile_picture="https://api.dicebear.com/7.x/bottts/svg?seed=Archivist",
+            role="user",
+            is_active=True,
+            is_verified=True,
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+    return user
+
 
 def get_current_user(
     authorization: str = Header(None),
@@ -94,17 +125,23 @@ def get_current_user(
 ):
     token = None
     if authorization and authorization.startswith("Bearer "):
-        token = authorization.split(" ")[1]
+        parts = authorization.split(" ", 1)
+        if len(parts) == 2 and parts[1].strip():
+            token = parts[1].strip()
     elif access_token:
         token = access_token
 
     if not token:
+        if not AUTH_REQUIRED:
+            return _get_or_create_guest_user(db)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing or invalid authentication token"
         )
     payload = decode_jwt(token)
-    if not payload:
+    if not payload or payload.get("type") != "access" or payload.get("action"):
+        if not AUTH_REQUIRED:
+            return _get_or_create_guest_user(db)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token invalid or expired"
