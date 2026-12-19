@@ -165,6 +165,7 @@ def ask_ai(user_id: int, question: str, model: str = None, response_length: str 
         db = load_vector_store(user_id)
 
         context = ""
+        docs = []
 
         # ✅ If vector DB exists → search using advanced retrieval
         if db is not None:
@@ -191,13 +192,15 @@ def ask_ai(user_id: int, question: str, model: str = None, response_length: str 
             current_prompt += "\n(Note: If you use facts from the Context, please cite the Source and Page number inline, e.g. [Document.pdf, Page X])"
 
         # Apply dynamic configurations
-        selected_model = "llama-3.1-8b-instant"
+        selected_model = "openai/gpt-oss-20b"
         if model:
             model_lower = model.lower()
-            if "gpt" in model_lower or "claude" in model_lower or "gemini" in model_lower or "70b" in model_lower or "versatile" in model_lower:
-                selected_model = "llama-3.3-70b-versatile"
+            if "gpt" in model_lower or "claude" in model_lower or "gemini" in model_lower or "70b" in model_lower or "versatile" in model_lower or "120b" in model_lower:
+                selected_model = "openai/gpt-oss-120b"
+            elif "qwen" in model_lower:
+                selected_model = "qwen/qwen3.8-27b"
             elif "mixtral" in model_lower:
-                selected_model = "mixtral-8x7b-32768"
+                selected_model = "openai/gpt-oss-20b"
 
         temp = 0.7
         if creativity is not None:
@@ -230,7 +233,6 @@ def ask_ai(user_id: int, question: str, model: str = None, response_length: str 
         from app.database import SessionLocal
         from app.models.chat import Chat
         db_session = SessionLocal()
-        
         try:
             recent_chats = db_session.query(Chat).filter(Chat.user_id == user_id).order_by(Chat.created_at.asc()).all()
             # limit context window payload to the last 15 chats (30 turns)
@@ -243,6 +245,8 @@ def ask_ai(user_id: int, question: str, model: str = None, response_length: str 
             # Fallback to in-memory list if DB query fails
             for msg in conversation_history[user_id]:
                 messages.append(msg)
+        finally:
+            db_session.close()
             
         # Append current turn
         messages.append({
@@ -261,15 +265,16 @@ def ask_ai(user_id: int, question: str, model: str = None, response_length: str 
         answer = chat_completion.choices[0].message.content
         
         # Save to DB
+        db_save_session = SessionLocal()
         try:
             new_chat = Chat(user_id=user_id, question=question, answer=answer)
-            db_session.add(new_chat)
-            db_session.commit()
+            db_save_session.add(new_chat)
+            db_save_session.commit()
         except Exception as db_save_err:
             print("[DB Warning] Failed to save chat to database:", db_save_err)
-            db_session.rollback()
+            db_save_session.rollback()
         finally:
-            db_session.close()
+            db_save_session.close()
             
         # Update history (store clean question without context)
         conversation_history[user_id].append({"role": "user", "content": question})

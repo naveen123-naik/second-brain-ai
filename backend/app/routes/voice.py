@@ -156,7 +156,7 @@ async def voice_conversation(file: UploadFile = File(...), current_user: User = 
                             "content": transcript
                         }
                     ],
-                    model="llama-3.3-70b-versatile",
+                    model="openai/gpt-oss-120b",
                     max_tokens=2048
                 )
                 answer = chat_completion.choices[0].message.content
@@ -185,4 +185,4 @@ async def voice_conversation(file: UploadFile = File(...), current_user: User = 
     finally:
         # Cleanup temp file
         if os.path.exists(temp_audio_path):
-            os.remove(temp_audio_path)
+            os.remove(temp_audio_path)

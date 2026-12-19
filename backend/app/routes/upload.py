@@ -250,7 +250,7 @@ Document Text:
                     "content": prompt
                 }
             ],
-            model="llama-3.1-8b-instant",
+            model="openai/gpt-oss-20b",
             response_format={"type": "json_object"},
             temperature=0.2,
             max_tokens=3000

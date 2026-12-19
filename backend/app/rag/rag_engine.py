@@ -35,9 +35,9 @@ Return ONLY the rewritten search query. No preamble, no explanation, no formatti
 
         chat_completion = client.chat.completions.create(
             messages=[{"role": "user", "content": prompt}],
-            model="llama-3.1-8b-instant",
+            model="openai/gpt-oss-20b",
             temperature=0.1,
-            max_tokens=256
+            max_tokens=1024
         )
         rewritten = chat_completion.choices[0].message.content.strip()
         print(f"[RAG] Rewritten query: '{question}' -> '{rewritten}'")
@@ -62,9 +62,9 @@ Return ONLY a JSON list of strings containing exactly 3 query variations. Do not
 
         chat_completion = client.chat.completions.create(
             messages=[{"role": "user", "content": prompt}],
-            model="llama-3.1-8b-instant",
+            model="openai/gpt-oss-20b",
             temperature=0.3,
-            max_tokens=256
+            max_tokens=1024
         )
         response_text = chat_completion.choices[0].message.content.strip()
         
@@ -177,11 +177,13 @@ Answer:"""
         # Append latest question with context
         messages.append({"role": "user", "content": prompt})
         
-        selected_model = "llama-3.1-8b-instant"
+        selected_model = "openai/gpt-oss-20b"
         if model:
             model_lower = model.lower()
-            if "70b" in model_lower or "versatile" in model_lower:
-                selected_model = "llama-3.3-70b-versatile"
+            if "70b" in model_lower or "versatile" in model_lower or "120b" in model_lower:
+                selected_model = "openai/gpt-oss-120b"
+            elif "qwen" in model_lower:
+                selected_model = "qwen/qwen3.8-27b"
                 
         # 7. Call LLM
         chat_completion = client.chat.completions.create(

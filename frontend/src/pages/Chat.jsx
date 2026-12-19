@@ -15,6 +15,25 @@ function Chat() {
   const scrollRef = useRef(null);
   const inputRef = useRef(null);
   const { addQuery, restoreTarget, clearRestore, chatId, refreshHistory } = useOutletContext();
+  const [prevChatId, setPrevChatId] = useState(chatId);
+  const [prevRestoreTarget, setPrevRestoreTarget] = useState(restoreTarget);
+
+  if (restoreTarget !== prevRestoreTarget) {
+    setPrevRestoreTarget(restoreTarget);
+    if (restoreTarget) {
+      setMessages([
+        { role: 'user', text: restoreTarget.question },
+        { role: 'assistant', text: restoreTarget.answer }
+      ]);
+    }
+  }
+
+  if (chatId !== prevChatId) {
+    setPrevChatId(chatId);
+    setMessages([
+      { role: "assistant", text: "Neural link established. How may I access the archives for you today?" }
+    ]);
+  }
 
   useEffect(() => {
     const handleOutsideClick = (e) => {
@@ -41,23 +60,12 @@ function Chat() {
     }
   };
 
-  // Handle sidebar history item click (restoration)
+  // Clear restore target after syncing history item into local state
   useEffect(() => {
     if (restoreTarget) {
-      setMessages([
-        { role: 'user', text: restoreTarget.question },
-        { role: 'assistant', text: restoreTarget.answer }
-      ]);
       clearRestore();
     }
-  }, [restoreTarget]);
-
-  // Reset the screen on chatId change (e.g. click New Chat / fresh reload)
-  useEffect(() => {
-    setMessages([
-      { role: "assistant", text: "Neural link established. How may I access the archives for you today?" }
-    ]);
-  }, [chatId]);
+  }, [restoreTarget, clearRestore]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -81,7 +89,7 @@ function Chat() {
       const creativity = creativityVal ? parseFloat(creativityVal) : 0.7;
       const language = localStorage.getItem("preferred_language") || "English";
 
-      const res = await API.post("/chat", { 
+      const res = await API.post("/chat/", { 
         question: userQ,
         model,
         response_length,

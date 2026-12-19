@@ -5,5 +5,5 @@ export const sendVoice = async (audio) => {
   const formData = new FormData()
   formData.append("file", audio)
 
-  return API.post("/Voice", formData)
+  return API.post("/voice/conversation", formData)
 }

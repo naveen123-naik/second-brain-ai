@@ -49,7 +49,7 @@ function Dashboard() {
     setActiveView("chat");
     const startTime = Date.now();
     try {
-      const res = await API.post("/chat", { question: userQ });
+      const res = await API.post("/chat/", { question: userQ });
       const aiAnswer = res.data.answer || "No response received.";
 
       // Enforce minimum 4 seconds loading delay

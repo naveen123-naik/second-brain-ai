@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import API from "../api/api";
 import { Shield, Mail, Lock, Loader2, ArrowRight, AlertCircle, Sparkles } from "lucide-react";
@@ -30,7 +30,7 @@ function Login() {
     fetchConfig();
   }, []);
 
-  const handleCredentialResponse = async (response) => {
+  const handleCredentialResponse = useCallback(async (response) => {
     setGoogleLoading(true);
     setError("");
     try {
@@ -50,7 +50,7 @@ function Login() {
     } finally {
       setGoogleLoading(false);
     }
-  };
+  }, [navigate]);
 
   useEffect(() => {
     if (!googleClientId) return;
@@ -90,7 +90,7 @@ function Login() {
       }, 100);
       return () => clearInterval(interval);
     }
-  }, [googleClientId]);
+  }, [googleClientId, handleCredentialResponse]);
 
   const handleLogin = async (e) => {
     e.preventDefault();

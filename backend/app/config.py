@@ -17,7 +17,7 @@ DB_USE_NULLPOOL = os.getenv("DB_USE_NULLPOOL", "False").lower() == "true"
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET")
 
-ELEVEN_API_KEY = os.getenv("ELEVEN_API_KEY")
+ELEVEN_API_KEY = os.getenv("ELEVENLABS_API_KEY") or os.getenv("ELEVEN_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
 def get_allowed_origins():
@@ -42,4 +42,4 @@ def get_allowed_origins():
             
     # Return unique values
     return list(set(origins))
-
+
